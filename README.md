@@ -1,9 +1,35 @@
 # commitgen.nvim
 
+[![Neovim](https://img.shields.io/badge/Neovim-0.10%2B-57A143?logo=neovim&logoColor=white)](https://neovim.io)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![No deps](https://img.shields.io/badge/dependencies-zero-blue)](#requirements)
+
 Generate git commit messages with an LLM, right from Neovim (or headlessly from lazygit).
 Provider-agnostic — swap between **Anthropic**, **OpenAI**, or a **local Ollama model**
 by changing config, no code edits required. Async, zero external Lua dependencies,
 Neovim 0.10+.
+
+![commitgen.nvim demo](assets/demo.gif)
+
+## Quick start
+
+1. Install with your plugin manager (lazy.nvim shown, others below):
+
+   ```lua
+   {
+     "JungCode/commitgen.nvim",
+     cmd = { "CommitGen", "CommitGenAndCommit" },
+     opts = {
+       provider = "anthropic",              -- or "openai" / "ollama"
+       model = "claude-sonnet-4-5",
+       api_key_env = "ANTHROPIC_API_KEY",   -- export this in your shell
+     },
+   }
+   ```
+
+2. Export your key once in your shell profile: `export ANTHROPIC_API_KEY=sk-...`
+3. Stage some changes: `git add .`
+4. Run `:CommitGen` — done. See [Usage](#usage) for the headless/lazygit flow.
 
 ## Features
 
@@ -196,6 +222,8 @@ Each provider entry needs:
 3. Run `:CommitGenAndCommit` to generate and commit in one step, no editor
    opened.
 
+![CommitGen filling a commit message buffer](assets/screenshot.png)
+
 ### Keymaps (optional)
 
 ```lua
@@ -224,6 +252,8 @@ whole async generate-and-commit chain actually settles, so the headless
 `nvim` instance won't quit (`qa`) before the commit happens.
 
 ## How it works
+
+![architecture](assets/architecture.svg)
 
 - `get_staged_diff()` runs `git diff --cached` synchronously (cheap, local) and
   returns `nil, err` if there's nothing staged or the cwd isn't a git repo.
