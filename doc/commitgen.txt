@@ -10,50 +10,85 @@ CONTENTS                                                  *commitgen-contents*
     5. Prompt template ........ |commitgen-prompt|
     6. Lua API ............... |commitgen-api|
     7. lazygit integration .... |commitgen-lazygit|
-    8. Caveats ................ |commitgen-caveats|
+    8. How it works ........... |commitgen-how-it-works|
+    9. Caveats ................ |commitgen-caveats|
 
 ==============================================================================
 1. INTRODUCTION                                       *commitgen-introduction*
 
 commitgen.nvim generates git commit messages from your staged diff using
-Gemini, via a local gemini-web2api instance
+Gemini. It bundles gemini-web2api
 (https://github.com/Sophomoresty/gemini-web2api) — an OpenAI-compatible
-proxy in front of the Gemini web UI. No API key required by default. All
-network calls are async (|vim.system|) and never block the editor.
+proxy in front of the Gemini web UI — and auto-starts/stops it on demand.
+No API key required by default, no server to run yourself. All network
+calls are async (|vim.system|) and never block the editor.
 
-Requires Neovim 0.10+, `git`, and `curl` on $PATH, plus a running
-gemini-web2api instance. No external Lua deps.
+Requires Neovim 0.10+, `git` and `curl` on $PATH. `python3` is also needed
+the first time `:CommitGen` runs, to create commitgen's own private venv
+(see |commitgen-how-it-works|) — unless you set `server.python_cmd` or
+`server.enabled = false` yourself. No external Lua deps.
 
 ==============================================================================
 2. SETUP                                                     *commitgen-setup*
 
 >lua
     require("commitgen").setup({
-      endpoint_url = "http://localhost:8081/v1/chat/completions",
+      endpoint_url = nil,    -- derived from server.host/server.port if left nil
       model = "gemini-3.5-flash-thinking",
-      api_key = nil,        -- only needed if gemini-web2api's config.json sets api_keys
+      api_key = nil,         -- only needed if you configure gemini-web2api to require auth
       max_tokens = 300,
       prompt_template = nil, -- string "{diff}" template or function(diff)
+      server = {
+        enabled = true,      -- auto-start the vendored gemini-web2api if nothing answers at endpoint_url
+        host = "127.0.0.1",
+        port = 8081,
+        python_cmd = nil,    -- nil = auto-manage a private venv (created + httpx-installed on first use)
+        startup_timeout_ms = 20000,
+        poll_interval_ms = 400,
+      },
     })
 <
 
 Options merge over defaults with |vim.tbl_deep_extend()| ("force"), so you
 only need to specify what differs from the defaults shown above.
 
+Pointing at an already-running or remote gemini-web2api instead of
+auto-starting: ~
+>lua
+    require("commitgen").setup({
+      endpoint_url = "http://my-server:8081/v1/chat/completions",
+      api_key = "sk-your-key", -- if that instance's config.json defines api_keys
+      server = { enabled = false },
+    })
+<
+
+Using your own Python instead of the auto-managed venv: ~
+>lua
+    require("commitgen").setup({
+      server = { python_cmd = "/usr/bin/python3" }, -- must already have httpx installed
+    })
+<
+
 ==============================================================================
 3. COMMANDS                                               *commitgen-commands*
 
                                                                   *:CommitGen*
-:CommitGen              Generate a commit message from the staged diff and
-                         insert it into the current buffer. If the buffer's
-                         'filetype' is "gitcommit" its contents are replaced;
-                         otherwise the message is inserted below the cursor.
+:CommitGen              Generate a full commit message (subject + body) from
+                         the staged diff, copy it to the clipboard (`+` and
+                         unnamed registers), and show it in a toast. If the
+                         current buffer is an editable `gitcommit` buffer,
+                         also inserts it there directly.
+
+                                                             *:CommitGenShort*
+:CommitGenShort          Same flow as |:CommitGen|, but forces a dedicated
+                         subject-only prompt (no body), regardless of the
+                         configured `prompt_template`.
 
                                                           *:CommitGenAndCommit*
 :CommitGenAndCommit      Generate a commit message and run
                          `git commit -F <tmpfile>` directly — no editor
-                         step. Intended for headless/scripted use (see
-                         |commitgen-lazygit|).
+                         step. Fully async; doesn't block the editor. See
+                         |commitgen-lazygit| for headless/blocking use.
 
 ==============================================================================
 4. MODELS                                                    *commitgen-models*
@@ -69,15 +104,6 @@ tune reasoning depth:
 >lua
     require("commitgen").setup({
       model = "gemini-3.5-flash-thinking@think=2",
-    })
-<
-
-Pointing at a remote/custom gemini-web2api instance, or one with `api_keys`
-configured: ~
->lua
-    require("commitgen").setup({
-      endpoint_url = "http://my-server:8081/v1/chat/completions",
-      api_key = "sk-your-key",
     })
 <
 
@@ -108,28 +134,37 @@ configured: ~
 The built-in default (Conventional Commits, subject under 72 chars) lives in
 `lua/commitgen/init.lua` next to `local default_prompt_template = ...` —
 edit it there if you'd rather change the shipped default than override it.
+|:CommitGenShort| always uses its own dedicated subject-only template
+(`short_prompt_template` in the same file), independent of this setting.
 
 ==============================================================================
 6. LUA API                                                     *commitgen-api*
 
                                                         *commitgen.setup()*
-setup({opts})            Configure the plugin and register |:CommitGen| and
-                          |:CommitGenAndCommit|. See |commitgen-setup|.
+setup({opts})            Configure the plugin and register |:CommitGen|,
+                          |:CommitGenShort| and |:CommitGenAndCommit|. See
+                          |commitgen-setup|.
 
                                                 *commitgen.get_staged_diff()*
 get_staged_diff()         Returns the `git diff --cached` output, or
                           `nil, err` if empty or not a git repo.
 
                                                        *commitgen.generate()*
-generate({callback})      Builds the prompt, POSTs it to gemini-web2api, and
-                          invokes `callback(message)` on success or
+generate({callback}, {opts})
+                          Builds the prompt, ensures gemini-web2api is
+                          reachable (auto-starting it if needed), POSTs it,
+                          and invokes `callback(message)` on success or
                           `callback(nil, err)` on any failure. Always calls
                           `callback` exactly once. Fully async.
+                          {opts}.prompt_template overrides the configured
+                          prompt template for this call only (used by
+                          |:CommitGenShort|).
 
                                                  *commitgen.insert_message()*
 insert_message({message}) Inserts {message} into the current buffer:
                           replaces contents if 'filetype' is "gitcommit",
-                          otherwise inserts below the cursor.
+                          otherwise inserts below the cursor. Warns instead
+                          if the buffer isn't modifiable.
 
                                      *commitgen.commit_with_generated_message()*
 commit_with_generated_message({opts})
@@ -157,8 +192,27 @@ Bind a key in lazygit's `customCommands` to generate-and-commit headlessly:
         subprocess: true
 <
 
+`{ blocking = true }` makes it block until the whole async chain settles, so
+the headless `nvim` instance won't quit (`qa`) before the commit happens.
+Omit it (as |:CommitGenAndCommit| does) for interactive use.
+
 ==============================================================================
-8. CAVEATS                                                   *commitgen-caveats*
+8. HOW IT WORKS                                        *commitgen-how-it-works*
+
+`commitgen.server` (`lua/commitgen/server.lua`) health-checks `endpoint_url`
+first; only if nothing answers does it spawn the vendored
+`vendor/gemini-web2api/gemini_web2api.py`, creating (once) a private venv
+under `stdpath("data")/commitgen/venv` with `httpx` installed if
+`server.python_cmd` isn't set. Once the response comes back, the server
+process is stopped again — unless it was already running before commitgen
+touched it, in which case it's left alone.
+
+`commitgen.toast` (`lua/commitgen/toast.lua`) renders a single floating-window
+toast, updated in place across every stage (spinner while in-progress, a
+final icon on completion), with no dependency on any notification plugin.
+
+==============================================================================
+9. CAVEATS                                                   *commitgen-caveats*
 
 gemini-web2api works by reverse-engineering the Gemini web app's internal
 protocol rather than using an official API. It can break whenever Google
