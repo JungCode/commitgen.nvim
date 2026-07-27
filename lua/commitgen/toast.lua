@@ -58,6 +58,20 @@ local function ensure_win()
   vim.wo[state.win].wrap = false
 end
 
+--- Truncates a line to fit within `width` display columns, appending an
+--- ellipsis if anything was cut — avoids text spilling past the floating
+--- window's border (which nvim does not clip on its own with wrap=false).
+local function truncate(line, width)
+  if vim.fn.strdisplaywidth(line) <= width then
+    return line
+  end
+  local out = vim.fn.strcharpart(line, 0, math.max(width - 1, 1))
+  while vim.fn.strdisplaywidth(out) > width - 1 do
+    out = vim.fn.strcharpart(out, 0, vim.fn.strchars(out) - 1)
+  end
+  return out .. "…"
+end
+
 local function render(icon, msg, hl)
   ensure_win()
 
@@ -69,6 +83,10 @@ local function render(icon, msg, hl)
     width = math.max(width, vim.fn.strdisplaywidth(l))
   end
   width = math.min(width, math.floor(vim.o.columns * MAX_WIDTH_RATIO))
+
+  for i, l in ipairs(lines) do
+    lines[i] = truncate(l, width)
+  end
 
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
   vim.api.nvim_win_set_config(state.win, {
