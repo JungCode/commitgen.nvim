@@ -4,37 +4,40 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![No deps](https://img.shields.io/badge/dependencies-zero-blue)](#requirements)
 
-Generate git commit messages with an LLM, right from Neovim (or headlessly from lazygit).
-Provider-agnostic — swap between **Anthropic**, **OpenAI**, or a **local Ollama model**
-by changing config, no code edits required. Async, zero external Lua dependencies,
-Neovim 0.10+.
+Generate git commit messages with Gemini, right from Neovim (or headlessly from lazygit).
+Talks to a local [gemini-web2api](https://github.com/Sophomoresty/gemini-web2api) instance
+(an OpenAI-compatible proxy in front of the Gemini web UI) — **no API key needed**.
+Async, zero external Lua dependencies, Neovim 0.10+.
 
 ![commitgen.nvim demo](assets/demo.gif)
 
 ## Quick start
 
-1. Install with your plugin manager (lazy.nvim shown, others below):
+1. Run [gemini-web2api](https://github.com/Sophomoresty/gemini-web2api) locally (defaults
+   to `http://localhost:8081`):
+
+   ```bash
+   pip install httpx
+   python gemini_web2api.py
+   ```
+
+2. Install with your plugin manager (lazy.nvim shown, others below):
 
    ```lua
    {
      "JungCode/commitgen.nvim",
      cmd = { "CommitGen", "CommitGenAndCommit" },
-     opts = {
-       provider = "anthropic",              -- or "openai" / "ollama"
-       model = "claude-sonnet-4-5",
-       api_key_env = "ANTHROPIC_API_KEY",   -- export this in your shell
-     },
+     opts = {}, -- defaults already point at localhost:8081, no key required
    }
    ```
 
-2. Export your key once in your shell profile: `export ANTHROPIC_API_KEY=sk-...`
 3. Stage some changes: `git add .`
 4. Run `:CommitGen` — done. See [Usage](#usage) for the headless/lazygit flow.
 
 ## Features
 
-- **Provider abstraction** — built-in support for Anthropic, OpenAI, and Ollama.
-  Register your own provider (internal proxy, different API) via `setup()`.
+- **Zero API key** — talks to a local gemini-web2api instance; no Anthropic/OpenAI
+  billing account needed.
 - **Fully customizable prompt** — override with a string template (`{diff}` placeholder)
   or a function for complete control over wording/style/rules.
 - **Async everywhere** — uses `vim.system` + `curl`, never blocks the UI, never crashes
@@ -44,14 +47,15 @@ Neovim 0.10+.
     (replaces contents of a `gitcommit` buffer, or inserts below cursor elsewhere).
   - `:CommitGenAndCommit` — generate and run `git commit -F <tmpfile>` directly,
     no editor step. Designed for headless use (lazygit, scripts).
-- Clear `vim.notify` errors for every failure mode: missing API key, empty staged
-  diff, curl failure, unparseable response, git commit failure.
+- Clear `vim.notify` errors for every failure mode: empty staged diff, curl failure,
+  unparseable response, git commit failure.
 
 ## Requirements
 
 - Neovim **0.10+**
 - `git` and `curl` on your `$PATH`
-- An API key for your chosen provider (not needed for Ollama)
+- A running [gemini-web2api](https://github.com/Sophomoresty/gemini-web2api) instance
+  (local process or Docker container)
 
 ## Installation
 
@@ -61,11 +65,7 @@ Neovim 0.10+.
 {
   "JungCode/commitgen.nvim",
   cmd = { "CommitGen", "CommitGenAndCommit" },
-  opts = {
-    provider = "anthropic",
-    model = "claude-sonnet-4-5",
-    api_key_env = "ANTHROPIC_API_KEY",
-  },
+  opts = {},
 }
 ```
 
@@ -75,11 +75,7 @@ Neovim 0.10+.
 use({
   "JungCode/commitgen.nvim",
   config = function()
-    require("commitgen").setup({
-      provider = "anthropic",
-      model = "claude-sonnet-4-5",
-      api_key_env = "ANTHROPIC_API_KEY",
-    })
+    require("commitgen").setup({})
   end,
 })
 ```
@@ -91,63 +87,41 @@ Plug 'JungCode/commitgen.nvim'
 ```
 
 ```lua
-require("commitgen").setup({
-  provider = "anthropic",
-  model = "claude-sonnet-4-5",
-  api_key_env = "ANTHROPIC_API_KEY",
-})
+require("commitgen").setup({})
 ```
 
 ## Setup
 
 ```lua
 require("commitgen").setup({
-  provider = "anthropic",      -- "anthropic" | "openai" | "ollama" | your custom key
-  model = "claude-sonnet-4-5", -- provider-specific model string
-  api_key_env = "ANTHROPIC_API_KEY", -- env var to read the key from (ignored by Ollama)
+  endpoint_url = "http://localhost:8081/v1/chat/completions", -- your gemini-web2api instance
+  model = "gemini-3.5-flash-thinking", -- see gemini-web2api's README for available models
+  api_key = nil,        -- only needed if gemini-web2api's config.json sets `api_keys`
   max_tokens = 300,
-  prompt_template = nil,       -- string with "{diff}", or function(diff) -> string; see below
-  providers = {},              -- register custom providers here
+  prompt_template = nil, -- string with "{diff}", or function(diff) -> string; see below
 })
 ```
 
 Config is merged over sane defaults with `vim.tbl_deep_extend("force", ...)`,
 so you only need to set what differs.
 
-### Switching providers
-
-Just change config — no code edits.
-
-**Anthropic (Claude):**
+### Pointing at a remote or custom gemini-web2api instance
 
 ```lua
 require("commitgen").setup({
-  provider = "anthropic",
-  model = "claude-sonnet-4-5",
-  api_key_env = "ANTHROPIC_API_KEY",
-  max_tokens = 300,
+  endpoint_url = "http://my-server:8081/v1/chat/completions",
+  api_key = "sk-your-key", -- if gemini-web2api's config.json defines api_keys
 })
 ```
 
-**OpenAI:**
+### Model options
 
-```lua
-require("commitgen").setup({
-  provider = "openai",
-  model = "gpt-4o-mini",
-  api_key_env = "OPENAI_API_KEY",
-  max_tokens = 300,
-})
-```
-
-**Ollama (local, no API key):**
-
-```lua
-require("commitgen").setup({
-  provider = "ollama",
-  model = "llama3.1",
-})
-```
+gemini-web2api exposes several Gemini models (see its README for the full,
+up-to-date list): `gemini-3.6-flash`, `gemini-3.5-flash`,
+`gemini-3.5-flash-thinking` (default here — extended thinking, longest output),
+`gemini-3.5-flash-thinking-lite`, `gemini-3.1-pro`, `gemini-auto`,
+`gemini-flash-lite`. Append `@think=N` (0=deepest, 4=shallowest) to any
+thinking-capable model to tune reasoning depth, e.g. `model = "gemini-3.5-flash-thinking@think=2"`.
 
 ### Customizing the prompt
 
@@ -173,45 +147,6 @@ require("commitgen").setup({
 
 The default prompt template lives in `lua/commitgen/init.lua` right above `local defaults = {...}` —
 edit it in place if you'd rather change the built-in default than override it in `setup()`.
-
-### Registering a custom provider
-
-Point at an internal proxy or any other chat-completion-shaped API:
-
-```lua
-require("commitgen").setup({
-  provider = "myproxy",
-  providers = {
-    myproxy = {
-      endpoint_url = "https://llm-proxy.internal/v1/chat",
-      requires_key = true,
-      headers = function(api_key)
-        return { ["Authorization"] = "Bearer " .. api_key, ["Content-Type"] = "application/json" }
-      end,
-      build_request_body = function(prompt, opts)
-        return {
-          model = opts.model,
-          messages = { { role = "user", content = prompt } },
-          max_tokens = opts.max_tokens,
-        }
-      end,
-      parse_response = function(decoded)
-        return decoded.choices[1].message.content
-      end,
-    },
-  },
-})
-```
-
-Each provider entry needs:
-
-| Field                 | Type                              | Purpose                                              |
-| --------------------- | ---------------------------------- | ----------------------------------------------------- |
-| `endpoint_url`        | `string`                           | HTTP endpoint to POST to                              |
-| `requires_key`        | `boolean`                          | whether `api_key_env` must resolve to a non-empty value |
-| `headers(api_key)`    | `function -> table<string,string>` | auth/content headers (differs per provider)           |
-| `build_request_body(prompt, opts)` | `function -> table`   | request payload shape (differs per provider)          |
-| `parse_response(decoded)` | `function -> string, string?` | extracts message text from the decoded JSON response  |
 
 ## Usage
 
@@ -242,14 +177,16 @@ customCommands:
     context: "files"
     description: "Generate commit msg with LLM and commit"
     command: >
-      nvim --headless -c "lua require('commitgen').commit_with_generated_message()" -c "qa"
+      nvim --headless -c "lua require('commitgen').commit_with_generated_message({ blocking = true })" -c "qa"
     loadingText: "Generating commit message..."
     subprocess: true
 ```
 
-`commit_with_generated_message()` blocks (via `vim.wait`, up to 60s) until the
+`{ blocking = true }` makes it block (via `vim.wait`, up to 60s) until the
 whole async generate-and-commit chain actually settles, so the headless
-`nvim` instance won't quit (`qa`) before the commit happens.
+`nvim` instance won't quit (`qa`) before the commit happens. Omit it (as
+`:CommitGenAndCommit` does) for interactive use — the editor stays responsive
+and the toast tracks progress normally.
 
 ## How it works
 
@@ -257,13 +194,21 @@ whole async generate-and-commit chain actually settles, so the headless
 
 - `get_staged_diff()` runs `git diff --cached` synchronously (cheap, local) and
   returns `nil, err` if there's nothing staged or the cwd isn't a git repo.
-- `generate(callback)` builds the prompt from `prompt_template`, asks the active
-  provider to build the request body + headers, POSTs via `curl` through
-  `vim.system` (fully async), and calls `callback(message)` on success or
-  `callback(nil, err)` on any failure — always exactly once, on the main loop.
+- `generate(callback)` builds the prompt from `prompt_template`, POSTs an
+  OpenAI-shaped request body to `endpoint_url` via `curl` through `vim.system`
+  (fully async), and calls `callback(message)` on success or `callback(nil, err)`
+  on any failure — always exactly once, on the main loop.
 - `insert_message(message)` writes the result into the buffer.
 - `commit_with_generated_message()` writes the message to a tempfile and runs
   `git commit -F <tmpfile>`, cleaning up the tempfile afterward.
+
+## Caveats
+
+gemini-web2api works by reverse-engineering the Gemini web app's internal
+protocol rather than using an official API — so it can break whenever Google
+changes the web UI, and it may sit in a legal gray area with respect to
+Google's Terms of Service. Use at your own risk, and prefer an official API
+key (Anthropic/OpenAI/etc.) for anything you depend on being stable.
 
 ## License
 

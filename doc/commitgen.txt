@@ -1,4 +1,4 @@
-*commitgen.txt*    Generate git commit messages with an LLM
+*commitgen.txt*    Generate git commit messages with Gemini (gemini-web2api)
 
 ==============================================================================
 CONTENTS                                                  *commitgen-contents*
@@ -6,32 +6,34 @@ CONTENTS                                                  *commitgen-contents*
     1. Introduction .......... |commitgen-introduction|
     2. Setup ................. |commitgen-setup|
     3. Commands .............. |commitgen-commands|
-    4. Providers ............. |commitgen-providers|
+    4. Models ................. |commitgen-models|
     5. Prompt template ........ |commitgen-prompt|
     6. Lua API ............... |commitgen-api|
     7. lazygit integration .... |commitgen-lazygit|
+    8. Caveats ................ |commitgen-caveats|
 
 ==============================================================================
 1. INTRODUCTION                                       *commitgen-introduction*
 
-commitgen.nvim generates git commit messages from your staged diff using an
-LLM. It is provider-agnostic: Anthropic, OpenAI, and Ollama ship built in,
-and you can register any other HTTP chat-completion-shaped provider. All
+commitgen.nvim generates git commit messages from your staged diff using
+Gemini, via a local gemini-web2api instance
+(https://github.com/Sophomoresty/gemini-web2api) — an OpenAI-compatible
+proxy in front of the Gemini web UI. No API key required by default. All
 network calls are async (|vim.system|) and never block the editor.
 
-Requires Neovim 0.10+, `git`, and `curl` on $PATH. No external Lua deps.
+Requires Neovim 0.10+, `git`, and `curl` on $PATH, plus a running
+gemini-web2api instance. No external Lua deps.
 
 ==============================================================================
 2. SETUP                                                     *commitgen-setup*
 
 >lua
     require("commitgen").setup({
-      provider = "anthropic",       -- "anthropic" | "openai" | "ollama" | custom
-      model = "claude-sonnet-4-5",  -- provider-specific model string
-      api_key_env = "ANTHROPIC_API_KEY", -- env var holding the key (ignored by ollama)
+      endpoint_url = "http://localhost:8081/v1/chat/completions",
+      model = "gemini-3.5-flash-thinking",
+      api_key = nil,        -- only needed if gemini-web2api's config.json sets api_keys
       max_tokens = 300,
-      prompt_template = nil,        -- string "{diff}" template or function(diff)
-      providers = {},               -- custom provider definitions
+      prompt_template = nil, -- string "{diff}" template or function(diff)
     })
 <
 
@@ -54,68 +56,28 @@ only need to specify what differs from the defaults shown above.
                          |commitgen-lazygit|).
 
 ==============================================================================
-4. PROVIDERS                                             *commitgen-providers*
+4. MODELS                                                    *commitgen-models*
 
-Built-in providers: `"anthropic"`, `"openai"`, `"ollama"`.
+gemini-web2api exposes several Gemini models (see its README for the
+up-to-date list): `gemini-3.6-flash`, `gemini-3.5-flash`,
+`gemini-3.5-flash-thinking` (default here), `gemini-3.5-flash-thinking-lite`,
+`gemini-3.1-pro`, `gemini-auto`, `gemini-flash-lite`.
 
-Anthropic (Claude): ~
+Append `@think=N` (0=deepest, 4=shallowest) to a thinking-capable model to
+tune reasoning depth:
+
 >lua
     require("commitgen").setup({
-      provider = "anthropic",
-      model = "claude-sonnet-4-5",
-      api_key_env = "ANTHROPIC_API_KEY",
+      model = "gemini-3.5-flash-thinking@think=2",
     })
 <
 
-OpenAI: ~
+Pointing at a remote/custom gemini-web2api instance, or one with `api_keys`
+configured: ~
 >lua
     require("commitgen").setup({
-      provider = "openai",
-      model = "gpt-4o-mini",
-      api_key_env = "OPENAI_API_KEY",
-    })
-<
-
-Ollama (local, no API key): ~
->lua
-    require("commitgen").setup({
-      provider = "ollama",
-      model = "llama3.1",
-    })
-<
-
-Custom provider: ~
-Register any HTTP chat-completion-shaped endpoint via the `providers` table
-in |commitgen-setup|. Each entry requires:
-
-    endpoint_url            HTTP endpoint to POST to
-    requires_key             boolean; whether an API key is required
-    headers(api_key)         function -> table<string,string>
-    build_request_body(prompt, opts)   function -> table (request body)
-    parse_response(decoded)  function -> string, string?  (message, err)
-
->lua
-    require("commitgen").setup({
-      provider = "myproxy",
-      providers = {
-        myproxy = {
-          endpoint_url = "https://llm-proxy.internal/v1/chat",
-          requires_key = true,
-          headers = function(api_key)
-            return { ["Authorization"] = "Bearer " .. api_key, ["Content-Type"] = "application/json" }
-          end,
-          build_request_body = function(prompt, opts)
-            return {
-              model = opts.model,
-              messages = { { role = "user", content = prompt } },
-              max_tokens = opts.max_tokens,
-            }
-          end,
-          parse_response = function(decoded)
-            return decoded.choices[1].message.content
-          end,
-        },
-      },
+      endpoint_url = "http://my-server:8081/v1/chat/completions",
+      api_key = "sk-your-key",
     })
 <
 
@@ -144,8 +106,8 @@ in |commitgen-setup|. Each entry requires:
 <
 
 The built-in default (Conventional Commits, subject under 72 chars) lives in
-`lua/commitgen/init.lua` next to `local default_prompt_template = ...` — edit
-it there if you'd rather change the shipped default than override it.
+`lua/commitgen/init.lua` next to `local default_prompt_template = ...` —
+edit it there if you'd rather change the shipped default than override it.
 
 ==============================================================================
 6. LUA API                                                     *commitgen-api*
@@ -159,7 +121,7 @@ get_staged_diff()         Returns the `git diff --cached` output, or
                           `nil, err` if empty or not a git repo.
 
                                                        *commitgen.generate()*
-generate({callback})      Builds the prompt, calls the active provider, and
+generate({callback})      Builds the prompt, POSTs it to gemini-web2api, and
                           invokes `callback(message)` on success or
                           `callback(nil, err)` on any failure. Always calls
                           `callback` exactly once. Fully async.
@@ -170,12 +132,14 @@ insert_message({message}) Inserts {message} into the current buffer:
                           otherwise inserts below the cursor.
 
                                      *commitgen.commit_with_generated_message()*
-commit_with_generated_message()
+commit_with_generated_message({opts})
                           Generates a message and runs
-                          `git commit -F <tmpfile>` directly. Blocks (via
-                          |vim.wait()|, up to 60s) until the async chain
-                          settles — safe to follow immediately with `:qa`
-                          in a headless invocation.
+                          `git commit -F <tmpfile>` directly. Fully async by
+                          default — doesn't block the editor. Pass
+                          {opts}.blocking = true to block (via |vim.wait()|,
+                          up to 60s) until the async chain settles — needed
+                          only for headless invocation, so it's safe to
+                          follow immediately with `:qa`.
 
 ==============================================================================
 7. LAZYGIT INTEGRATION                                     *commitgen-lazygit*
@@ -188,9 +152,17 @@ Bind a key in lazygit's `customCommands` to generate-and-commit headlessly:
         context: "files"
         description: "Generate commit msg with LLM and commit"
         command: >
-          nvim --headless -c "lua require('commitgen').commit_with_generated_message()" -c "qa"
+          nvim --headless -c "lua require('commitgen').commit_with_generated_message({ blocking = true })" -c "qa"
         loadingText: "Generating commit message..."
         subprocess: true
 <
+
+==============================================================================
+8. CAVEATS                                                   *commitgen-caveats*
+
+gemini-web2api works by reverse-engineering the Gemini web app's internal
+protocol rather than using an official API. It can break whenever Google
+changes the web UI, and may sit in a legal gray area with respect to
+Google's Terms of Service. Use at your own risk.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

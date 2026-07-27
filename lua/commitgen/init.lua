@@ -1,31 +1,35 @@
 -- lua/commitgen/init.lua
 --
--- commitgen.nvim — generate git commit messages with an LLM (provider-agnostic).
+-- commitgen.nvim — generate git commit messages using gemini-web2api
+-- (https://github.com/Sophomoresty/gemini-web2api), a local OpenAI-compatible
+-- proxy in front of the Gemini web UI. No API key required by default.
+--
+-- The server is vendored (vendor/gemini-web2api/) and auto-started on demand
+-- by lua/commitgen/server.lua — no manual `python gemini_web2api.py` step.
 --
 -- ============================================================================
--- EXAMPLE SETUP — swap providers just by changing config, no code edits
+-- EXAMPLE SETUP
 -- ============================================================================
 --
--- Anthropic (default):
+-- Defaults (auto-starts the vendored server locally on first use, no key):
+--   require("commitgen").setup({})
+--
+-- Custom model / key / server settings:
 --   require("commitgen").setup({
---     provider = "anthropic",
---     model = "claude-sonnet-4-5",
---     api_key_env = "ANTHROPIC_API_KEY",
+--     model = "gemini-3.5-flash-thinking",
+--     api_key = "sk-your-key", -- only if you want gemini-web2api to require auth
 --     max_tokens = 300,
+--     server = {
+--       port = 8081,
+--       python_cmd = "python3", -- or a venv's python, e.g. "~/.venvs/gemini/bin/python"
+--       startup_timeout_ms = 20000,
+--     },
 --   })
 --
--- OpenAI:
+-- Point at an already-running / remote gemini-web2api instead of auto-starting:
 --   require("commitgen").setup({
---     provider = "openai",
---     model = "gpt-4o-mini",
---     api_key_env = "OPENAI_API_KEY",
---     max_tokens = 300,
---   })
---
--- Ollama (local, no API key):
---   require("commitgen").setup({
---     provider = "ollama",
---     model = "llama3.1",
+--     endpoint_url = "http://my-server:8081/v1/chat/completions",
+--     server = { enabled = false },
 --   })
 --
 -- Custom / fully overridden prompt (function form — full control of prompt text):
@@ -40,104 +44,11 @@
 --     prompt_template = "Diff:\n{diff}\n\nRespond with ONLY a one-line commit subject, no body.",
 --   })
 --
--- Registering an entirely custom provider (e.g. an internal proxy):
---   require("commitgen").setup({
---     provider = "myproxy",
---     providers = {
---       myproxy = {
---         endpoint_url = "https://llm-proxy.internal/v1/chat",
---         headers = function(api_key)
---           return { ["Authorization"] = "Bearer " .. api_key, ["Content-Type"] = "application/json" }
---         end,
---         build_request_body = function(prompt, opts)
---           return { model = opts.model, messages = { { role = "user", content = prompt } }, max_tokens = opts.max_tokens }
---         end,
---         parse_response = function(decoded)
---           return decoded.choices[1].message.content
---         end,
---       },
---     },
---   })
---
 -- ============================================================================
 
+local toast = require("commitgen.toast")
+
 local M = {}
-
--- ----------------------------------------------------------------------------
--- Built-in providers
--- ----------------------------------------------------------------------------
-
-local builtin_providers = {
-  anthropic = {
-    endpoint_url = "https://api.anthropic.com/v1/messages",
-    requires_key = true,
-    headers = function(api_key)
-      return {
-        ["x-api-key"] = api_key,
-        ["anthropic-version"] = "2023-06-01",
-        ["content-type"] = "application/json",
-      }
-    end,
-    build_request_body = function(prompt, opts)
-      return {
-        model = opts.model,
-        max_tokens = opts.max_tokens,
-        messages = { { role = "user", content = prompt } },
-      }
-    end,
-    parse_response = function(decoded)
-      if decoded.content and decoded.content[1] and decoded.content[1].text then
-        return decoded.content[1].text
-      end
-      return nil, "unexpected Anthropic response shape"
-    end,
-  },
-
-  openai = {
-    endpoint_url = "https://api.openai.com/v1/chat/completions",
-    requires_key = true,
-    headers = function(api_key)
-      return {
-        ["Authorization"] = "Bearer " .. api_key,
-        ["content-type"] = "application/json",
-      }
-    end,
-    build_request_body = function(prompt, opts)
-      return {
-        model = opts.model,
-        max_tokens = opts.max_tokens,
-        messages = { { role = "user", content = prompt } },
-      }
-    end,
-    parse_response = function(decoded)
-      if decoded.choices and decoded.choices[1] and decoded.choices[1].message then
-        return decoded.choices[1].message.content
-      end
-      return nil, "unexpected OpenAI response shape"
-    end,
-  },
-
-  ollama = {
-    endpoint_url = "http://localhost:11434/api/chat",
-    requires_key = false,
-    headers = function(_)
-      return { ["content-type"] = "application/json" }
-    end,
-    build_request_body = function(prompt, opts)
-      return {
-        model = opts.model,
-        stream = false,
-        messages = { { role = "user", content = prompt } },
-      }
-    end,
-    parse_response = function(decoded)
-      if decoded.message and decoded.message.content then
-        return decoded.message.content
-      end
-      return nil, "unexpected Ollama response shape"
-    end,
-  },
-}
 
 -- ----------------------------------------------------------------------------
 -- Default config
@@ -158,32 +69,69 @@ Diff:
 {diff}
 ]]
 
+-- Used by :CommitGenShort — subject line only, no body, regardless of
+-- whatever `prompt_template` is configured for the regular :CommitGen.
+local short_prompt_template = [[
+You are an expert software engineer writing a git commit message.
+Follow the Conventional Commits format (e.g. "feat:", "fix:", "refactor:", "chore:", "docs:", "test:").
+Respond with ONLY a single-line commit subject, under 72 characters, imperative mood, no trailing period.
+Do not include a body, blank lines, markdown fences, or any commentary — the subject line only.
+
+Diff:
+{diff}
+]]
+
 local defaults = {
-  provider = "anthropic",
-  model = "claude-sonnet-4-5",
-  api_key_env = "ANTHROPIC_API_KEY",
+  endpoint_url = nil, -- derived from server.host/server.port if left nil
+  model = "gemini-3.5-flash-thinking",
+  api_key = nil, -- optional; set only if gemini-web2api's config.json defines api_keys
   max_tokens = 300,
   prompt_template = default_prompt_template,
-  providers = {}, -- user-registered custom providers merge in here
+  server = {
+    enabled = true, -- auto-start the vendored gemini-web2api if nothing answers at endpoint_url
+    host = "127.0.0.1",
+    port = 8081,
+    python_cmd = nil, -- nil = auto-manage a private venv (created + httpx-installed on first use)
+    startup_timeout_ms = 20000,
+    poll_interval_ms = 400,
+  },
 }
 
 M._config = vim.deepcopy(defaults)
-M._providers = vim.deepcopy(builtin_providers)
 
 function M.setup(opts)
   opts = opts or {}
   M._config = vim.tbl_deep_extend("force", vim.deepcopy(defaults), opts)
 
-  -- merge custom providers on top of builtins
-  M._providers = vim.tbl_deep_extend("force", vim.deepcopy(builtin_providers), M._config.providers or {})
+  if not M._config.endpoint_url then
+    M._config.endpoint_url =
+      string.format("http://%s:%d/v1/chat/completions", M._config.server.host, M._config.server.port)
+  end
 
-  vim.api.nvim_create_user_command("CommitGen", function()
+  local function generate_and_show(opts)
     M.generate(function(message, err)
       if err then
         return -- M.generate already notified the user
       end
-      M.insert_message(message)
-    end)
+
+      vim.fn.setreg("+", message)
+      vim.fn.setreg('"', message)
+
+      local bufnr = vim.api.nvim_get_current_buf()
+      if vim.bo[bufnr].filetype == "gitcommit" and vim.bo[bufnr].modifiable then
+        M.insert_message(message)
+      end
+
+      toast.done("copied to clipboard\n\n" .. message, vim.log.levels.INFO)
+    end, opts)
+  end
+
+  vim.api.nvim_create_user_command("CommitGen", function()
+    generate_and_show()
+  end, {})
+
+  vim.api.nvim_create_user_command("CommitGenShort", function()
+    generate_and_show({ prompt_template = short_prompt_template })
   end, {})
 
   vim.api.nvim_create_user_command("CommitGenAndCommit", function()
@@ -212,8 +160,8 @@ end
 
 -- gsub replacement given as a function avoids treating diff text (which can
 -- contain "%") as a gsub pattern-replacement escape sequence.
-local function build_prompt(diff)
-  local tmpl = M._config.prompt_template
+local function build_prompt(diff, tmpl)
+  tmpl = tmpl or M._config.prompt_template
   if type(tmpl) == "function" then
     return tmpl(diff)
   end
@@ -224,68 +172,82 @@ end
 
 --- Generate a commit message asynchronously.
 --- Calls callback(message) on success, or callback(nil, err) on any failure
---- (missing key, empty diff, curl failure, unparseable response). Always
---- calls callback exactly once, synchronously or from the event loop, so
---- callers can reliably detect completion (see commit_with_generated_message).
---- Also still notifies the user directly via vim.notify on every failure.
-function M.generate(callback)
+--- (empty diff, server unreachable/failed to start, curl failure,
+--- unparseable response). Always calls callback exactly once, synchronously
+--- or from the event loop, so callers can reliably detect completion (see
+--- commit_with_generated_message). Also still notifies the user directly
+--- via vim.notify on every failure.
+--- opts.prompt_template overrides the configured prompt_template for this
+--- call only (see :CommitGenShort).
+function M.generate(callback, opts)
   local cfg = M._config
-  local provider = M._providers[cfg.provider]
-
-  if not provider then
-    local msg = "unknown provider '" .. tostring(cfg.provider) .. "'"
-    vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
-    callback(nil, msg)
-    return
-  end
-
-  local api_key = nil
-  if provider.requires_key then
-    api_key = cfg.api_key_env and vim.env[cfg.api_key_env] or nil
-    if not api_key or api_key == "" then
-      local msg = "missing API key — set $" .. tostring(cfg.api_key_env) .. " for provider '" .. cfg.provider .. "'"
-      vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
-      callback(nil, msg)
-      return
-    end
-  end
+  opts = opts or {}
 
   local diff, err = M.get_staged_diff()
   if not diff then
-    vim.notify("commitgen: " .. err, vim.log.levels.WARN)
+    toast.done("commitgen: " .. err, vim.log.levels.WARN)
     callback(nil, err)
     return
   end
 
-  local prompt = build_prompt(diff)
-  local body = provider.build_request_body(prompt, cfg)
+  local server = require("commitgen.server")
+  server.ensure(cfg, function(ok, start_err, handle)
+    if not ok then
+      local msg = start_err or "gemini-web2api is not reachable"
+      toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
+      callback(nil, msg)
+      return
+    end
+    M._request(diff, function(message, req_err)
+      -- Only stop servers we started ourselves this call (handle ~= nil);
+      -- an already-running instance we merely reused is left alone.
+      if handle then
+        server.stop(handle)
+      end
+      callback(message, req_err)
+    end, opts.prompt_template)
+  end)
+end
+
+--- Sends the actual chat-completion request once the server is confirmed up.
+function M._request(diff, callback, prompt_template)
+  local cfg = M._config
+  local prompt = build_prompt(diff, prompt_template)
+  local body = {
+    model = cfg.model,
+    max_tokens = cfg.max_tokens,
+    messages = { { role = "user", content = prompt } },
+  }
   local ok_encode, encoded_body = pcall(vim.json.encode, body)
   if not ok_encode then
     local msg = "failed to encode request body: " .. tostring(encoded_body)
-    vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
+    toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
     callback(nil, msg)
     return
   end
 
-  local headers = provider.headers(api_key)
-  local curl_args = { "curl", "-sS", "-X", "POST", provider.endpoint_url, "--data-binary", "@-" }
-  for k, v in pairs(headers) do
+  toast.progress("generating commit message (" .. cfg.model .. ")...")
+
+  local curl_args = { "curl", "-sS", "-X", "POST", cfg.endpoint_url, "--data-binary", "@-" }
+  table.insert(curl_args, "-H")
+  table.insert(curl_args, "content-type: application/json")
+  if cfg.api_key and cfg.api_key ~= "" then
     table.insert(curl_args, "-H")
-    table.insert(curl_args, k .. ": " .. v)
+    table.insert(curl_args, "Authorization: Bearer " .. cfg.api_key)
   end
 
   vim.system(curl_args, { text = true, stdin = encoded_body }, function(result)
     vim.schedule(function()
       if result.code ~= 0 then
         local msg = "curl failed (exit " .. result.code .. "): " .. (result.stderr or "unknown error")
-        vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
+        toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
 
       if not result.stdout or vim.trim(result.stdout) == "" then
-        local msg = "empty response from provider"
-        vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
+        local msg = "empty response from gemini-web2api — is it running at " .. cfg.endpoint_url .. "?"
+        toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
@@ -293,7 +255,7 @@ function M.generate(callback)
       local ok_decode, decoded = pcall(vim.json.decode, result.stdout)
       if not ok_decode then
         local msg = "could not parse JSON response: " .. tostring(decoded)
-        vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
+        toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
@@ -301,15 +263,19 @@ function M.generate(callback)
       if decoded.error then
         local msg = type(decoded.error) == "table" and (decoded.error.message or vim.inspect(decoded.error))
           or tostring(decoded.error)
-        vim.notify("commitgen: provider returned error: " .. msg, vim.log.levels.ERROR)
+        toast.done("commitgen: gemini-web2api returned error: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
 
-      local message, parse_err = provider.parse_response(decoded)
+      local message
+      if decoded.choices and decoded.choices[1] and decoded.choices[1].message then
+        message = decoded.choices[1].message.content
+      end
+
       if not message then
-        local msg = "failed to parse response: " .. tostring(parse_err)
-        vim.notify("commitgen: " .. msg, vim.log.levels.ERROR)
+        local msg = "unexpected response shape from gemini-web2api"
+        toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
@@ -321,9 +287,17 @@ end
 
 --- Insert message into a gitcommit buffer (replacing contents) or below cursor otherwise.
 function M.insert_message(message)
-  local lines = vim.split(message, "\n", { plain = true })
   local bufnr = vim.api.nvim_get_current_buf()
 
+  if not vim.bo[bufnr].modifiable then
+    vim.notify(
+      "commitgen: current buffer is not modifiable — open a gitcommit buffer or a normal file first\n\n" .. message,
+      vim.log.levels.WARN
+    )
+    return
+  end
+
+  local lines = vim.split(message, "\n", { plain = true })
   if vim.bo[bufnr].filetype == "gitcommit" then
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   else
@@ -332,11 +306,14 @@ function M.insert_message(message)
   end
 end
 
---- Generate a message and run `git commit -F <tmpfile>` directly (no editor step).
---- Suitable for headless invocation (e.g. from lazygit). Blocks (via vim.wait)
---- until the whole async chain settles, so a headless caller that immediately
---- follows this with `-c "qa"` won't quit before the commit actually happens.
-function M.commit_with_generated_message()
+--- Generate a message and run `git commit -F <tmpfile>` directly (no editor
+--- step). Fully async — doesn't block the editor, toast tracks progress
+--- normally. Pass opts.blocking = true (only for headless invocation, e.g.
+--- lazygit) to block via vim.wait until the whole chain settles, so a
+--- headless caller that immediately follows this with `-c "qa"` won't quit
+--- before the commit actually happens.
+function M.commit_with_generated_message(opts)
+  opts = opts or {}
   local done = false
 
   M.generate(function(message, err)
@@ -348,35 +325,38 @@ function M.commit_with_generated_message()
     local tmpfile = vim.fn.tempname()
     local fd = io.open(tmpfile, "w")
     if not fd then
-      vim.notify("commitgen: failed to write temp commit message file", vim.log.levels.ERROR)
+      toast.done("commitgen: failed to write temp commit message file", vim.log.levels.ERROR)
       done = true
       return
     end
     fd:write(message)
     fd:close()
 
+    toast.progress("committing...")
     vim.system({ "git", "commit", "-F", tmpfile }, { text = true }, function(result)
       vim.schedule(function()
         os.remove(tmpfile)
         if result.code ~= 0 then
-          vim.notify(
+          toast.done(
             "commitgen: git commit failed (exit " .. result.code .. "): " .. (result.stderr or ""),
             vim.log.levels.ERROR
           )
         else
-          vim.notify("commitgen: committed successfully", vim.log.levels.INFO)
+          toast.done("commitgen: committed successfully", vim.log.levels.INFO)
         end
         done = true
       end)
     end)
   end)
 
-  -- generate() always calls its callback exactly once (sync on early
-  -- failure, or async once curl+commit settle), so this reliably blocks a
-  -- headless caller until real completion rather than guessing a delay.
-  vim.wait(60000, function()
-    return done
-  end, 50)
+  if opts.blocking then
+    -- generate() always calls its callback exactly once (sync on early
+    -- failure, or async once curl+commit settle), so this reliably blocks a
+    -- headless caller until real completion rather than guessing a delay.
+    vim.wait(60000, function()
+      return done
+    end, 50)
+  end
 end
 
 return M
