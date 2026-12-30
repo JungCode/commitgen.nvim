@@ -260,27 +260,34 @@ function M._request(diff, callback, prompt_template)
         return
       end
 
-      if decoded.error then
-        local msg = type(decoded.error) == "table" and (decoded.error.message or vim.inspect(decoded.error))
-          or tostring(decoded.error)
+      local response = type(decoded) == "table" and decoded or {}
+      if response.error and response.error ~= vim.NIL then
+        local msg = response.error
+        if type(msg) == "table" then
+          msg = type(msg.message) == "string" and msg.message or vim.inspect(msg)
+        end
+        msg = tostring(msg)
         toast.done("commitgen: gemini-web2api returned error: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
 
-      local message
-      if decoded.choices and decoded.choices[1] and decoded.choices[1].message then
-        message = decoded.choices[1].message.content
+      local choices = response.choices
+      local choice = type(choices) == "table" and choices[1]
+      local message = type(choice) == "table" and choice.message
+      local content = type(message) == "table" and message.content
+      if type(content) == "string" then
+        content = vim.trim(content)
       end
 
-      if not message then
-        local msg = "unexpected response shape from gemini-web2api"
+      if type(content) ~= "string" or content == "" then
+        local msg = "gemini-web2api returned no usable commit message — try again"
         toast.done("commitgen: " .. msg, vim.log.levels.ERROR)
         callback(nil, msg)
         return
       end
 
-      callback(vim.trim(message))
+      callback(content)
     end)
   end)
 end
